@@ -2543,6 +2543,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * (undefined) keeps the streaming card. For users who find the live card noisy.
    */
   disableStreamingCard?: boolean;
+  /**
+   * When true, deliver ordinary replies as native Feishu plain-text chat
+   * bubbles (`msg_type: "text"`) instead of interactive card containers.
+   * Explicit custom cards (`--card-file` / `--card-json` / `--diff`) still use
+   * interactive cards.
+   */
+  plainTextReply?: boolean;
   /** Ordinary Claude Code/Codex replies. Absent preserves legacy delivery. */
   replyCardMode?: import('./services/turn-reply-card.js').ReplyCardMode;
   /** Main controls omitted from live streaming cards. Missing means show all. */
@@ -5615,6 +5622,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       showReplyTiming: entry.showReplyTiming === true || undefined,
       // Retired final-only preference must not opt into an extra terminal card.
       disableStreamingCard: entry.disableStreamingCard === true || entry.replyCardMode === 'final-only' || undefined,
+      plainTextReply: entry.plainTextReply === true || undefined,
       replyCardMode: entry.replyCardMode === 'unified' || entry.replyCardMode === 'final-only' ? 'unified' : undefined,
       thinkingCardToolResult: entry.thinkingCardToolResult === false ? false : undefined,
       replyCardShowTools: entry.replyCardShowTools === false ? false : undefined,

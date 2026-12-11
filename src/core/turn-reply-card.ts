@@ -90,6 +90,7 @@ export function replyCardModeFor(ds: DaemonSession, turnId = ds.currentTurnId): 
   if (prior) return prior;
   let cfg;
   try { cfg = getBot(ds.larkAppId).config; } catch { return 'legacy'; }
+  if (cfg.plainTextReply === true) return 'legacy';
   const cli = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId;
   const existing = new TurnReplyCardStore(config.session.dataDir).read(replyCardKey(ds, turnId));
   let mode: TurnReplyCardMode = existing?.mode ?? normalizeReplyCardMode(cfg.replyCardMode);

@@ -12147,6 +12147,7 @@ import { OncallGroupStore } from './services/oncall-group-store.js';
 import { attachWorkflowSidebarEntry, workflowNodeSessionEntry } from './im/lark/workflow-sidebar-entry.js';
 import { resolveWorkflowEntryLink } from './core/workflow-entry-link.js';
 import { applyInlineMentions, applyInlineMentionsToCard } from './im/lark/inline-mentions.js';
+import { formatPlainTextReply } from './im/lark/plain-text-reply.js';
 import { renderBrandTemplate } from './im/lark/brand-template.js';
 import {
   effectiveDefaultWorkingDir,
@@ -13186,6 +13187,20 @@ async function sendDryRun(rest: string[], preflightPlan?: ClientSendPlan): Promi
     process.exit(2);
   }
   const diagnostics: CardRenderDiagnostic[] = [];
+  const dryRunBotId = process.env.BOTMUX_LARK_APP_ID?.trim();
+  const dryRunPlainText = !diffInput && !!dryRunBotId && (() => {
+    try {
+      return getBot(dryRunBotId)?.config?.plainTextReply === true;
+    } catch {
+      return loadBotsJson().some(b => b?.larkAppId === dryRunBotId && b?.plainTextReply === true);
+    }
+  })();
+  if (dryRunPlainText) {
+    const plainText = formatPlainTextReply({ text: content });
+    const bytes = Buffer.byteLength(JSON.stringify({ text: plainText }), 'utf-8');
+    console.log(JSON.stringify({ dryRun: true, msgType: 'text', bytes, fits: bytes <= 150_000, text: plainText }, null, 2));
+    return;
+  }
   const configuredLinkMode = process.env.BOTMUX_CARD_LOCAL_LINK_MODE;
   const localHomeLinkMode: LocalHomeLinkMode = configuredLinkMode === 'disabled'
     ? 'disabled'
@@ -17696,6 +17711,39 @@ async function cmdSend(
             }
           }
         } catch { /* best-effort delivery index for replay healing */ }
+      }
+    } else if (!customCard && getBot(appId)?.config?.plainTextReply === true) {
+      // Native Feishu plain-text chat bubble mode (`plainTextReply: true`).
+      // Delivers ordinary replies via `msg_type: "text"` with native `<at user_id="...">`
+      // mentions and sends any `--images` as standalone Feishu `image` messages.
+      const plainBody = formatPlainTextReply({
+        text,
+        mentions,
+        noAutoMention,
+        isP2P: s.chatType === 'p2p',
+        forceBodyMention: renderMentionInBody,
+      });
+      if (plainBody) {
+        messageId = await dispatchPrimary(plainBody, 'text', false, undefined, text, 'non_patchable');
+        if (!turnPrimaryReplayed && imageKeys.length > 0) {
+          for (const imageKey of imageKeys) {
+            await fenceIsolatedOriginBeforeEffect();
+            const imgMsgId = await dispatchAfterOriginGate(JSON.stringify({ image_key: imageKey }), 'image');
+            attachmentMessageIds.push(imgMsgId);
+          }
+        }
+      } else if (imageKeys.length > 0) {
+        messageId = await dispatchPrimary(JSON.stringify({ image_key: imageKeys[0] }), 'image', false, undefined, text, 'non_patchable');
+        attachmentMessageIds.push(messageId);
+        if (!turnPrimaryReplayed && imageKeys.length > 1) {
+          for (const imageKey of imageKeys.slice(1)) {
+            await fenceIsolatedOriginBeforeEffect();
+            const imgMsgId = await dispatchAfterOriginGate(JSON.stringify({ image_key: imageKey }), 'image');
+            attachmentMessageIds.push(imgMsgId);
+          }
+        }
+      } else {
+        messageId = await dispatchPrimary(text || ' ', 'text', false, undefined, text, 'non_patchable');
       }
     } else {
       // 回复一律卡片（纯文本 post 路径已删）。

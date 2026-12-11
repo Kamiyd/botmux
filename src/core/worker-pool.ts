@@ -393,6 +393,7 @@ import { doubaoWorkspaceForSession } from '../services/doubao-transcript.js';
 import { getSessionUsageSnapshot, getSessionUsageWithContext } from './cost-calculator.js';
 import { repairReplyMarkdown } from '../services/reply-markdown.js';
 import { renderBrandTemplate } from '../im/lark/brand-template.js';
+import { formatPlainTextReply } from '../im/lark/plain-text-reply.js';
 import { handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn, cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled } from '../im/lark/cot-message.js';
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard } from './turn-reply-card.js';
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
@@ -39893,7 +39894,16 @@ function setupWorkerHandlers(
         // plain body-only card without the heavy contextual title/label chrome.
         // Folded follow-up answers keep the contextual header so users can tell
         // which folded message or thinking summary was answered.
-        const cardJson = msg.progress
+        const plainTextAbsorbed = botCfg.plainTextReply === true;
+        const absorbedRecipient = plainTextAbsorbed && ds.chatType !== 'p2p' ? daemonCardFooterRecipientOpenId(ds) : undefined;
+        const absorbedMsgType = plainTextAbsorbed ? 'text' : 'interactive';
+        const cardJson = plainTextAbsorbed
+          ? formatPlainTextReply({
+              text: answer,
+              mentions: absorbedRecipient ? [{ open_id: absorbedRecipient, name: '' }] : [],
+              isP2P: ds.chatType === 'p2p',
+            })
+          : msg.progress
           ? buildCanonicalFinalReplyCard({
               markdown: repairReplyMarkdown(answer),
               brand: '',
@@ -39932,7 +39942,7 @@ function setupWorkerHandlers(
             try { return getBot(ds.larkAppId).config.followUpReply === true; } catch { return false; }
           };
           const result = await deliverWithRetry(
-            () => scopedReply(cardJson, 'interactive', msg.turnId, { uuid, ...(replyTarget ? { replyTarget } : {}) }),
+            () => scopedReply(cardJson, absorbedMsgType, msg.turnId, { uuid, ...(replyTarget ? { replyTarget } : {}) }),
             stillWanted,
             (attempt, err) => logger.warn(`[${t}] Progress reply attempt ${attempt} failed: ${err instanceof Error ? err.message : String(err)}`),
           );
@@ -39963,7 +39973,7 @@ function setupWorkerHandlers(
                 backgroundReceipt?.replyUuid ?? msg.replyUuid,
                 (body, kind, turnId, options) => scopedReply(body, kind, turnId, { ...options, ...(replyTarget ? { replyTarget } : {}) }),
                 ownsLifecycleMutation, false, backgroundReplyFileState);
-              const messageId = await scopedReply(cardJson, 'interactive', msg.turnId, { uuid, ...(replyTarget ? { replyTarget } : {}) });
+              const messageId = await scopedReply(cardJson, absorbedMsgType, msg.turnId, { uuid, ...(replyTarget ? { replyTarget } : {}) });
               return messageId;
             },
             ownsLifecycleMutation,
@@ -41230,9 +41240,14 @@ async function deliverAntigravityBackgroundCarriers(
   const loc = localeForBot(ds.larkAppId);
   const answer = text.length > ABSORBED_REPLY_MAX_CHARS
     ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}` : text;
-  const card = buildCanonicalFinalReplyCard({ markdown: repairReplyMarkdown(answer), brand: '', locale: loc,
-    workingDir: ds.workingDir, localHomeLinkMode: daemonCardLocalHomeLinkMode(ds) });
-  const messageId = await post(card, 'interactive', identity.turnId,
+  const plainTextBg = (() => {
+    try { return getBot(ds.larkAppId)?.config?.plainTextReply === true; } catch { return false; }
+  })();
+  const payload = plainTextBg
+    ? formatPlainTextReply({ text: answer, isP2P: ds.chatType === 'p2p' })
+    : buildCanonicalFinalReplyCard({ markdown: repairReplyMarkdown(answer), brand: '', locale: loc,
+        workingDir: ds.workingDir, localHomeLinkMode: daemonCardLocalHomeLinkMode(ds) });
+  const messageId = await post(payload, plainTextBg ? 'text' : 'interactive', identity.turnId,
     { uuid: absorbedReplyUuid(ds.session.sessionId, identity.turnId, canonicalUuid) });
   const afterCard = check(false);
   if (afterCard?.status === 'delivered') return afterCard.messageId!;
@@ -43132,85 +43147,107 @@ function deliverFinalOutput(
           adopt: isSharedAdoptSession(ds),
         };
       })();
-      let cardJson = msg.kind === 'local-turn' || msg.kind === 'local-turn-headless'
-        ? buildContextualReplyCard({
-            title: localTurnTitle,
-            userText: msg.kind === 'local-turn' ? safeUserText ?? '' : undefined,
-            assistantText: repairReplyMarkdown(renderedAssistantText),
-            assistantLabel: storedSessionCliDisplayName(ds),
-            recipientOpenId: cardRecipientOpenId,
-            brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
-            locale: localeForBot(ds.larkAppId),
-            workingDir: ds.workingDir,
-            localHomeLinkMode,
-            usage: renderSnapshot.usage,
-            presentation: renderSnapshot,
-            ...(feedback ? { feedback } : {}),
-            ...(replyCardActionBinding ? { cardActions: replyCardActionBinding } : {}),
-          })
-        : buildCanonicalFinalReplyCard({
-            markdown: repairReplyMarkdown(msg.restoredTurn && !managedReceiver
-              ? `${restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId))}\n\n${finalMarkdown}`
-              : finalMarkdown),
-            ...(feedback ? { feedback } : {}),
-            recipientOpenId: cardRecipientOpenId,
-            brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
-            locale: localeForBot(ds.larkAppId),
-            workingDir: ds.workingDir,
-            localHomeLinkMode,
-            usage: renderSnapshot.usage,
-            presentation: renderSnapshot,
-            ...(replyCardActionBinding ? { cardActions: replyCardActionBinding } : {}),
-          });
-      if (msg.turnFailed) cardJson = appendTraexImageRecoveryAction(cardJson, {
-        cliId: effectiveCliId, errorCode: msg.turnFailureCode, turnId: msg.turnId,
-        rootId: sessionAnchorId(ds), sessionId: ds.session.sessionId, locale: localeForBot(ds.larkAppId),
-        localOwnedSession: !managedReceiver && !ds.session.headless && !replyCardSandboxBlocked(ds)
-          && !hasProtectedSessionMutationOwnership(ds) && !hasQueuedActivationAdmissionGate(ds) && !isSharedAdoptSession(ds)
-          && !isRemoteBackendSession(ds) && !ds.adoptedFrom && !ds.initConfig?.adoptMode,
-      });
-      if ((effectiveCliId === 'minimax' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && msg.turnFailed
-          && ['turn_budget_exhausted', 'execution_failed'].includes(msg.turnFailureCode ?? '')) {
-        // MiniMax/AtomCode use the legacy reply-card path. Keep the machine-readable
-        // reason visible on that actual carrier, even when the native message
-        // is generic; the ordered terminal independently owns settlement.
-        // This bounded, allowlisted code row fits within fitBuiltCard's
-        // CARD_LATE_CHROME_RESERVE_BYTES (2000) for late card chrome.
-        const failedCard = JSON.parse(cardJson);
-        failedCard.body.elements.unshift({ tag: 'markdown', element_id: 'botmux_turn_error',
-          content: tr('card.turn_failed.field_error', { errorCode: `\`${msg.turnFailureCode}\`` }, localeForBot(ds.larkAppId)) });
-        cardJson = JSON.stringify(failedCard);
-      }
-      if (msg.turnFailed) cardJson = appendFailedPromptActions(cardJson, {
-        cliId: effectiveCliId, record: ds.session.lastFailedTurn, turnId: msg.turnId,
-        rootId: sessionAnchorId(ds), sessionId: ds.session.sessionId, locale: localeForBot(ds.larkAppId),
-        localOwnedSession: !managedReceiver && !ds.session.headless && !replyCardSandboxBlocked(ds)
-          && !hasProtectedSessionMutationOwnership(ds) && !hasQueuedActivationAdmissionGate(ds) && !isSharedAdoptSession(ds)
-          && !isRemoteBackendSession(ds) && !ds.adoptedFrom && !ds.initConfig?.adoptMode,
-      });
-      const privateIntake = !managedReceiver && ds.chatType === 'p2p'
-        ? new OncallPrivateIntakeStore(config.session.dataDir).find(ds.larkAppId, ds.chatId, sessionAnchorId(ds))
-        : undefined;
-      const nativeLink = !managedReceiver ? await prepareNativeOncallCard(ds.larkAppId, ds.chatId, msg.replyTurnId ?? msg.turnId, ds.session.sessionId) : undefined;
-      if (!managedReceiver) {
-        cardJson = attachOncallGroupButton(cardJson, getBot(ds.larkAppId).config.oncallGroup, ds.chatId, ds.chatType, {
-          appId: ds.larkAppId, sessionId: ds.session.sessionId, questionId: msg.replyTurnId ?? msg.turnId, phase: 'final', nativeLink, privateIntake,
+      const plainTextMode = (() => {
+        try { return getBot(ds.larkAppId)?.config?.plainTextReply === true; } catch { return false; }
+      })();
+      let cardJson = '';
+      let plainTextContent = '';
+      let privateIntake: ReturnType<OncallPrivateIntakeStore['find']> | undefined;
+      let nativeLink: Awaited<ReturnType<typeof prepareNativeOncallCard>> | undefined;
+      if (plainTextMode) {
+        const rawPlain = msg.kind === 'local-turn' || msg.kind === 'local-turn-headless'
+          ? renderedAssistantText
+          : (msg.restoredTurn && !managedReceiver
+            ? `${restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId))}\n\n${deliveredAssistantText}`
+            : deliveredAssistantText);
+        plainTextContent = formatPlainTextReply({
+          text: rawPlain,
+          mentions: ds.chatType !== 'p2p' && cardRecipientOpenId ? [{ open_id: cardRecipientOpenId, name: '' }] : [],
+          isP2P: ds.chatType === 'p2p',
         });
+        sendReplyFile ||= canSendReplyFile && Buffer.byteLength(JSON.stringify({ text: plainTextContent }), 'utf-8') > 120_000;
+        feedbackPolicy = undefined;
+      } else {
+        cardJson = msg.kind === 'local-turn' || msg.kind === 'local-turn-headless'
+          ? buildContextualReplyCard({
+              title: localTurnTitle,
+              userText: msg.kind === 'local-turn' ? safeUserText ?? '' : undefined,
+              assistantText: repairReplyMarkdown(renderedAssistantText),
+              assistantLabel: storedSessionCliDisplayName(ds),
+              recipientOpenId: cardRecipientOpenId,
+              brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
+              locale: localeForBot(ds.larkAppId),
+              workingDir: ds.workingDir,
+              localHomeLinkMode,
+              usage: renderSnapshot.usage,
+              presentation: renderSnapshot,
+              ...(feedback ? { feedback } : {}),
+              ...(replyCardActionBinding ? { cardActions: replyCardActionBinding } : {}),
+            })
+          : buildCanonicalFinalReplyCard({
+              markdown: repairReplyMarkdown(msg.restoredTurn && !managedReceiver
+                ? `${restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId))}\n\n${finalMarkdown}`
+                : finalMarkdown),
+              ...(feedback ? { feedback } : {}),
+              recipientOpenId: cardRecipientOpenId,
+              brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
+              locale: localeForBot(ds.larkAppId),
+              workingDir: ds.workingDir,
+              localHomeLinkMode,
+              usage: renderSnapshot.usage,
+              presentation: renderSnapshot,
+              ...(replyCardActionBinding ? { cardActions: replyCardActionBinding } : {}),
+            });
+        if (msg.turnFailed) cardJson = appendTraexImageRecoveryAction(cardJson, {
+          cliId: effectiveCliId, errorCode: msg.turnFailureCode, turnId: msg.turnId,
+          rootId: sessionAnchorId(ds), sessionId: ds.session.sessionId, locale: localeForBot(ds.larkAppId),
+          localOwnedSession: !managedReceiver && !ds.session.headless && !replyCardSandboxBlocked(ds)
+            && !hasProtectedSessionMutationOwnership(ds) && !hasQueuedActivationAdmissionGate(ds) && !isSharedAdoptSession(ds)
+            && !isRemoteBackendSession(ds) && !ds.adoptedFrom && !ds.initConfig?.adoptMode,
+        });
+        if ((effectiveCliId === 'minimax' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && msg.turnFailed
+            && ['turn_budget_exhausted', 'execution_failed'].includes(msg.turnFailureCode ?? '')) {
+          // MiniMax/AtomCode use the legacy reply-card path. Keep the machine-readable
+          // reason visible on that actual carrier, even when the native message
+          // is generic; the ordered terminal independently owns settlement.
+          // This bounded, allowlisted code row fits within fitBuiltCard's
+          // CARD_LATE_CHROME_RESERVE_BYTES (2000) for late card chrome.
+          const failedCard = JSON.parse(cardJson);
+          failedCard.body.elements.unshift({ tag: 'markdown', element_id: 'botmux_turn_error',
+            content: tr('card.turn_failed.field_error', { errorCode: `\`${msg.turnFailureCode}\`` }, localeForBot(ds.larkAppId)) });
+          cardJson = JSON.stringify(failedCard);
+        }
+        if (msg.turnFailed) cardJson = appendFailedPromptActions(cardJson, {
+          cliId: effectiveCliId, record: ds.session.lastFailedTurn, turnId: msg.turnId,
+          rootId: sessionAnchorId(ds), sessionId: ds.session.sessionId, locale: localeForBot(ds.larkAppId),
+          localOwnedSession: !managedReceiver && !ds.session.headless && !replyCardSandboxBlocked(ds)
+            && !hasProtectedSessionMutationOwnership(ds) && !hasQueuedActivationAdmissionGate(ds) && !isSharedAdoptSession(ds)
+            && !isRemoteBackendSession(ds) && !ds.adoptedFrom && !ds.initConfig?.adoptMode,
+        });
+        privateIntake = !managedReceiver && ds.chatType === 'p2p'
+          ? new OncallPrivateIntakeStore(config.session.dataDir).find(ds.larkAppId, ds.chatId, sessionAnchorId(ds))
+          : undefined;
+        nativeLink = !managedReceiver ? await prepareNativeOncallCard(ds.larkAppId, ds.chatId, msg.replyTurnId ?? msg.turnId, ds.session.sessionId) : undefined;
+        if (!managedReceiver) {
+          cardJson = attachOncallGroupButton(cardJson, getBot(ds.larkAppId).config.oncallGroup, ds.chatId, ds.chatType, {
+            appId: ds.larkAppId, sessionId: ds.session.sessionId, questionId: msg.replyTurnId ?? msg.turnId, phase: 'final', nativeLink, privateIntake,
+          });
+        }
+        // §11 / §5.5: a node session's replies carry the run's「工作流 ›」entry
+        // at the signature row's right end (after the on-call button).
+        cardJson = attachWorkflowSidebarEntry(cardJson, workflowNodeSessionEntry(
+          ds.session.workflowNode,
+          (mainLarkAppId, runId) => resolveWorkflowEntryLink({
+            mainLarkAppId,
+            runId,
+            brand: getBotBrand(ds.larkAppId),
+            locale: localeForBot(ds.larkAppId),
+          }),
+        ));
+        sendReplyFile ||= canSendReplyFile && turnReplyCardRequestBytes(cardJson, ds.chatId) > TURN_REPLY_CARD_MAX_BYTES;
+        if (sendReplyFile) feedbackPolicy = undefined;
       }
-      // §11 / §5.5: a node session's replies carry the run's「工作流 ›」entry
-      // at the signature row's right end (after the on-call button).
-      cardJson = attachWorkflowSidebarEntry(cardJson, workflowNodeSessionEntry(
-        ds.session.workflowNode,
-        (mainLarkAppId, runId) => resolveWorkflowEntryLink({
-          mainLarkAppId,
-          runId,
-          brand: getBotBrand(ds.larkAppId),
-          locale: localeForBot(ds.larkAppId),
-        }),
-      ));
-      sendReplyFile ||= canSendReplyFile && turnReplyCardRequestBytes(cardJson, ds.chatId) > TURN_REPLY_CARD_MAX_BYTES;
-      if (sendReplyFile) feedbackPolicy = undefined;
-      const baseFeedbackCard = feedback && !sendReplyFile ? JSON.parse(cardJson) as Record<string, unknown> : undefined;
+      const baseFeedbackCard = !plainTextMode && feedback && !sendReplyFile ? JSON.parse(cardJson) as Record<string, unknown> : undefined;
 
       const proposedOutput = {
         targetChatId: ds.chatId,
@@ -43218,8 +43255,8 @@ function deliverFinalOutput(
         ...(!imOrigin && listenerOutputOwner
           ? { placement: listenerOutputPlacement }
           : {}),
-        msgType: 'interactive',
-        content: cardJson,
+        msgType: plainTextMode ? 'text' : 'interactive',
+        content: plainTextMode ? plainTextContent : cardJson,
       };
       const preparedImReply = imOrigin
         ? prepareVcMeetingImReply(config.session.dataDir, imOrigin, proposedOutput)
@@ -43408,7 +43445,7 @@ function deliverFinalOutput(
             (body, kind, turnId, options) => scopedReply(body, kind, turnId,
               { ...options, ...(frozenReplyTarget ? { replyTarget: frozenReplyTarget } : {}) }),
             ownsOpenSession, true, { file: imageFallback.replyFile }) : undefined;
-      const unifiedReply = recoveredBackgroundMessageId || sendReplyFile || durableDelivery || handoff
+      const unifiedReply = recoveredBackgroundMessageId || sendReplyFile || durableDelivery || handoff || plainTextMode
         ? undefined
         : !managedReceiver && (!msg.kind || msg.kind === 'bridge')
           ? await updateTurnReplyCard(ds, msg.turnId, {
@@ -43510,9 +43547,9 @@ function deliverFinalOutput(
             text: explicit?.finalText ?? safeAssistantText,
           });
         }
-        if (!sendReplyFile) placeReplyCardRowsOnLateFinal(ds, msg.turnId, messageId);
+        if (!sendReplyFile && !plainTextMode) placeReplyCardRowsOnLateFinal(ds, msg.turnId, messageId);
       }
-      if (!managedReceiver && !sendReplyFile) {
+      if (!managedReceiver && !sendReplyFile && !plainTextMode) {
         recordOncallGroupDelivery(config.session.dataDir, {
           appId: ds.larkAppId, chatId: ds.chatId, messageId, sessionId: ds.session.sessionId, rootId: sessionAnchorId(ds),
           questionId: msg.replyTurnId ?? msg.turnId,
